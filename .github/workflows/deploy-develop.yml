@@ -1,0 +1,132 @@
+name: Deploy develop (pruebas)
+
+# Despliega la rama `develop` en el sitio de pruebas de Hostinger.
+#
+# Todo se compila en GitHub (Composer y npm) y llega listo en un solo paquete:
+# el servidor solo descomprime, migra y actualiza las cachés.
+#
+# Configuración en GitHub (Settings -> Secrets and variables -> Actions). Van a nivel
+# de repositorio: los Environments no funcionan en repos privados del plan gratuito.
+#   - Variable  DEVELOP_DEPLOY_DIR   carpeta de la app, FUERA de la carpeta pública,
+#                            ej. /home/u123456789/domains/academiacolibrinic.com/apps/develop
+#   - Variable  DEVELOP_PUBLIC_DIR   carpeta pública del dominio o subdominio,
+#                            ej. /home/u123456789/domains/academiacolibrinic.com/public_html/develop
+#   - Secrets   HOSTINGER_HOST, HOSTINGER_USER, HOSTINGER_PORT, HOSTINGER_SSH_KEY
+#
+# Primera vez, a mano: crear la base de datos y el .env en DEVELOP_DEPLOY_DIR.
+
+on:
+  push:
+    branches:
+      - develop
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: deploy-develop
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    # Con workflow_dispatch se puede elegir cualquier rama: aquí solo entra develop.
+    if: github.ref == 'refs/heads/develop'
+    runs-on: ubuntu-latest
+
+    env:
+      DEPLOY_DIR: ${{ vars.DEVELOP_DEPLOY_DIR }}
+      PUBLIC_DIR: ${{ vars.DEVELOP_PUBLIC_DIR }}
+
+    steps:
+      - name: Check deploy target
+        run: |
+          if [ -z "$DEPLOY_DIR" ] || [ -z "$PUBLIC_DIR" ]; then
+            echo "ERROR: faltan las variables DEVELOP_DEPLOY_DIR o DEVELOP_PUBLIC_DIR."
+            exit 1
+          fi
+
+          # Salvaguarda: nunca desplegar encima de otro sitio.
+          case "$DEPLOY_DIR|$PUBLIC_DIR" in
+            /home/*/domains/academiacolibrinic.com/apps/develop\|/home/*/domains/academiacolibrinic.com/public_html/develop) ;;
+            *)
+              echo "ERROR: DEVELOP_DEPLOY_DIR o DEVELOP_PUBLIC_DIR no son las carpetas de develop de academiacolibrinic.com."
+              exit 1
+              ;;
+          esac
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Setup PHP 8.3
+        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # v2
+        with:
+          php-version: '8.3'
+          extensions: mbstring, bcmath, intl, gd, pdo_mysql, pdo_sqlite
+          tools: composer
+          coverage: none
+
+      - name: Install Composer dependencies
+        run: composer install --prefer-dist --no-interaction
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install Node dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+        env:
+          VITE_APP_NAME: Academia Colibrí
+
+      # Si un test falla, no se despliega nada.
+      - name: Run tests
+        run: |
+          cp .env.example .env
+          php artisan key:generate
+          php artisan test --parallel --compact
+        env:
+          DB_CONNECTION: sqlite
+          DB_DATABASE: ':memory:'
+
+      - name: Remove development dependencies
+        run: composer install --no-dev --prefer-dist --optimize-autoloader --no-interaction
+
+      # NO se incluyen storage ni .env: contienen los datos del servidor.
+      - name: Package release
+        run: bash .github/scripts/package.sh
+
+      - name: Upload release
+        uses: appleboy/scp-action@ff85246acaad7bdce478db94a363cd2bf7c90345 # v1
+        with:
+          host: ${{ secrets.HOSTINGER_HOST }}
+          username: ${{ secrets.HOSTINGER_USER }}
+          port: ${{ secrets.HOSTINGER_PORT }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          source: 'release.tar.gz'
+          target: '${{ vars.DEVELOP_DEPLOY_DIR }}/.release'
+
+      - name: Install release
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1
+        env:
+          DEPLOY_DIR: ${{ vars.DEVELOP_DEPLOY_DIR }}
+          PUBLIC_DIR: ${{ vars.DEVELOP_PUBLIC_DIR }}
+        with:
+          host: ${{ secrets.HOSTINGER_HOST }}
+          username: ${{ secrets.HOSTINGER_USER }}
+          port: ${{ secrets.HOSTINGER_PORT }}
+          key: ${{ secrets.HOSTINGER_SSH_KEY }}
+          envs: DEPLOY_DIR,PUBLIC_DIR
+          script: |
+            set -e
+            cd "$DEPLOY_DIR/.release"
+            # Restos de un deploy anterior que haya fallado.
+            rm -rf app public install.sh
+            tar -xzf release.tar.gz
+            bash install.sh
